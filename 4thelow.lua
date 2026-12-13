@@ -9,12 +9,11 @@
       ping when "Compensate ping" is on); it parries if the killer is inside
       "Range" either right now or at that predicted spot
     * "Humanize" adds a random 0..N ms delay before the press
-    * "Visualize parry" draws the parry range as a white circle on the ground around
-      each killer from any distance (red while you are inside it; the half behind the
-      killer is dim when "Only when killer faces me" is on), plus a faint circle at
-      where the killer is predicted to be. It works even with Auto Parry off and
-      redraws every frame (~120 Hz cap). If it draws nothing,
-      _G.__VDPARRY.status().vis says why.
+    * "Visualize parry" (only while Auto Parry is enabled) draws one white circle on
+      the ground around the killer with radius = Range, from any distance; it turns
+      red while you are inside it. With "Only when killer faces me" on, only the arc in
+      front of the killer is drawn. Redraws every frame (~120 Hz cap). If it draws
+      nothing, _G.__VDPARRY.status().vis says why (and how many fps it is drawing at).
     * the Enable toggle has an optional key (click the key box to bind; Esc cancels,
       Backspace clears) and a key mode: Toggle / Hold / Always
 
@@ -352,7 +351,7 @@ end
 
 -- returns how long to sleep before the next step
 function PP.step()
-    if not (CFG.on or CFG.vis) then PP.state = "off" return 0.25 end
+    if not CFG.on then PP.state = "off" return 0.25 end
     local now = clock()
     if now >= PP.nextScan then
         -- a known killer rarely changes: rescan slowly while one is tracked
@@ -386,8 +385,6 @@ function PP.step()
         PP.nextDist = now + (anyNear and 0.05 or 0.2)
     end
 
-    if not CFG.on then PP.state = "off" return 0.05 end  -- visualize only: tracking is all we need
-
     local near = false
     for _, t in pairs(PP.targets) do
         local d = t.dist
@@ -418,13 +415,27 @@ local function nTargets()
 end
 
 -- visualizer ------------------------------------------------------------------------
--- Runs on Heartbeat (capped at ~120 Hz), reads positions fresh every frame, and only
--- writes the Drawing properties that actually changed.
+-- One circle on the ground around the killer with radius = Range. With "Only when killer
+-- faces me" on, only the arc in front of the killer is drawn (that is the zone where the
+-- parry can fire). Runs on Heartbeat (~120 Hz cap), reads positions fresh every frame,
+-- reuses its tables and only writes the Drawing properties that changed.
 local DR = { rings = {} }
-local VIS = { info = "off", mode = "?", shown = false }
+local VIS = { info = "off", mode = "?", shown = false, fps = 0, n = 0, t0 = 0 }
 local RING_N = 24
 local COL_COLD = Color3.fromRGB(255, 255, 255)
 local COL_HOT = Color3.fromRGB(255, 70, 70)
+
+-- precomputed circle: vertex i at angle i/N, segment i's midpoint at angle (i-0.5)/N
+local COS, SIN, COSM, SINM = {}, {}, {}, {}
+for i = 0, RING_N do
+    local a = i / RING_N * math.pi * 2
+    COS[i], SIN[i] = math.cos(a), math.sin(a)
+end
+for i = 1, RING_N do
+    local a = (i - 0.5) / RING_N * math.pi * 2
+    COSM[i], SINM[i] = math.cos(a), math.sin(a)
+end
+local PTS, SHOW = {}, {}  -- reused every frame
 
 local function mk(kind)
     local ok, d = pcall(function() return Drawing.new(kind) end)
@@ -433,7 +444,6 @@ local function mk(kind)
 end
 
 local function setVis(d, v) d.Visible = v end
-local function setAlpha(d, v) d.Transparency = v end
 local function setColor(d, c) d.Color = c end
 local function setThick(d, t) d.Thickness = t end
 local function setFT(d, a, b) d.From = a d.To = b end
@@ -494,24 +504,30 @@ local function getProjector()
     end
 end
 
--- circle on the ground around c; segments behind the killer are dimmed when the
--- "only when killer faces me" check is on (the parry cannot fire from there)
-local function drawRing(proj, slot, c, r, hot, look, dim)
+local function drawRing(proj, slot, c, r, hot, look)
     local ring = DR.rings[slot]
     if not ring then
-        ring = { lines = {}, vis = {}, alpha = {}, hot = {} }
+        ring = { lines = {}, vis = {}, hot = {} }
         DR.rings[slot] = ring
     end
-    local lx, lz, hasLook = 0, 0, false
-    if look then
+    -- which segments to draw: all of them, or only the ones in front of the killer
+    local lx, lz, frontOnly = 0, 0, false
+    if CFG.face and look then
         lx, lz = look.X, look.Z
         local m = math.sqrt(lx * lx + lz * lz)
-        if m > 0.05 then lx, lz, hasLook = lx / m, lz / m, true end
+        if m > 0.05 then lx, lz, frontOnly = lx / m, lz / m, true end
     end
-    local pts = {}
+    for i = 1, RING_N do
+        SHOW[i] = not (frontOnly and lx * COSM[i] + lz * SINM[i] < -0.1)
+    end
+    -- project only the vertices a visible segment needs
+    local cx, cy, cz = c.X, c.Y - 2.5, c.Z
     for i = 0, RING_N do
-        local a = i / RING_N * math.pi * 2
-        pts[i] = proj(c + Vector3.new(math.cos(a) * r, -2.5, math.sin(a) * r))
+        if (i >= 1 and SHOW[i]) or (i < RING_N and SHOW[i + 1]) then
+            PTS[i] = proj(Vector3.new(cx + COS[i] * r, cy, cz + SIN[i] * r)) or false
+        else
+            PTS[i] = false
+        end
     end
     for i = 1, RING_N do
         local ln = ring.lines[i]
@@ -521,23 +537,13 @@ local function drawRing(proj, slot, c, r, hot, look, dim)
             pcall(setThick, ln, 2)
             ring.lines[i] = ln
         end
-        local a, b = pts[i - 1], pts[i]
-        if a and b then
-            local alpha = 1
-            if CFG.face and hasLook then
-                local am = (i - 0.5) / RING_N * math.pi * 2
-                if lx * math.cos(am) + lz * math.sin(am) < -0.1 then alpha = 0.3 end
-            end
-            alpha = alpha * dim
+        local a, b = PTS[i - 1], PTS[i]
+        if SHOW[i] and a and b then
             local ok, err = pcall(setFT, ln, a, b)
             if not ok then VIS.info = "line error: " .. tostring(err) end
             if ring.hot[i] ~= hot then
                 pcall(setColor, ln, hot and COL_HOT or COL_COLD)
                 ring.hot[i] = hot
-            end
-            if ring.alpha[i] ~= alpha then
-                pcall(setAlpha, ln, alpha)
-                ring.alpha[i] = alpha
             end
             if ring.vis[i] ~= true then
                 pcall(setVis, ln, true)
@@ -559,27 +565,19 @@ function PP.drawStep()
     if not mp then VIS.info = "waiting for character" PP.hideVis() return end
 
     local r = CFG.range
-    local slot, used = 0, {}
+    local slot = 0
     for _, t in pairs(PP.targets) do
         local kp = t.root and try(IO.pos, t.root) or nil  -- fresh every frame, any distance
         if kp then
             local pk = PP.predicted(t, kp)
             local hot = math.min((kp - mp).Magnitude, (pk - mp).Magnitude) <= r
             local cf = try(IO.cframe, t.root)
-            local look = cf and cf.LookVector
             slot = slot + 1
-            used[slot] = true
-            drawRing(proj, slot, kp, r, hot, look, 1)
-            -- the parry also fires if you are inside the circle at the predicted spot
-            if (pk - kp).Magnitude > 1 then
-                slot = slot + 1
-                used[slot] = true
-                drawRing(proj, slot, pk, r, hot, look, 0.45)
-            end
+            drawRing(proj, slot, kp, r, hot, cf and cf.LookVector)
         end
     end
     for k, ring in pairs(DR.rings) do
-        if not used[k] then hideRing(ring) end
+        if k > slot then hideRing(ring) end
     end
     if slot == 0 then
         VIS.info = "no killer found"
@@ -702,12 +700,12 @@ local RunService = getService("RunService")
 local lastDraw = 0
 local function visFrame()
     if not live() then return end
-    if not CFG.vis then
+    if not (CFG.vis and CFG.on) then
         if VIS.shown then
             VIS.shown = false
             pcall(PP.hideVis)
         end
-        VIS.info = "off"
+        VIS.info = CFG.vis and "enable Auto Parry to draw" or "off"
         return
     end
     local now = clock()
@@ -716,6 +714,10 @@ local function visFrame()
     VIS.shown = true
     local ok, err = pcall(PP.drawStep)
     if not ok then VIS.info = "error: " .. tostring(err) end
+    VIS.n = VIS.n + 1
+    if now - VIS.t0 >= 1 then
+        VIS.fps, VIS.n, VIS.t0 = VIS.n, 0, now
+    end
 end
 local hb
 if RunService then
@@ -742,7 +744,7 @@ _G.__VDPARRY = {
         _G.__VDPARRY = nil
     end,
     status = function()
-        return { state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason, vis = VIS.info }
+        return { state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason, vis = VIS.info .. " @ " .. VIS.fps .. " fps" }
     end,
     -- e.g. set("on", true), set("range", 10)
     set = function(key, value)
