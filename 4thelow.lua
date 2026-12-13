@@ -12,7 +12,7 @@
     * "Visualize parry" draws the parry range as a circle on the ground around each
       killer (the half you must stay out of is bright, the half behind them is dim
       when "Only when killer faces me" is on), plus a faint circle at where the
-      killer is predicted to be
+      killer is predicted to be (if it draws nothing, _G.__VDPARRY.status().vis says why)
     * the Enable toggle has an optional key (click the key box to bind; Esc cancels,
       Backspace clears) and a key mode: Toggle / Hold / Always
 
@@ -420,6 +420,7 @@ end
 
 -- visualizer ------------------------------------------------------------------------
 local DR = { rings = {} }
+local VIS = { info = "off", mode = "?" }
 local RING_N = 32
 
 local function mk(kind)
@@ -428,9 +429,16 @@ local function mk(kind)
     return nil
 end
 
+local function setVis(d, v) d.Visible = v end
+local function setAlpha(d, v) d.Transparency = v end
+local function setLine(ln, a, b, col, alpha)
+    ln.From, ln.To, ln.Color, ln.Thickness, ln.Visible = a, b, col, 2, true
+    pcall(setAlpha, ln, alpha)
+end
+
 function PP.hideVis()
     for _, ring in pairs(DR.rings) do
-        for _, d in pairs(ring) do pcall(function() d.Visible = false end) end
+        for _, d in pairs(ring) do pcall(setVis, d, false) end
     end
 end
 
@@ -441,15 +449,36 @@ function PP.removeVis()
     end
 end
 
-local function w2s(p)
-    local ok, s, on = pcall(WorldToScreen, p)
-    if ok and s and on ~= false then return s end
-    return nil
+-- world -> screen: Matcha's WorldToScreen when it exists, else plain camera math
+local function makeProjector()
+    if type(WorldToScreen) == "function" then
+        VIS.mode = "WorldToScreen"
+        return function(p)
+            local ok, s, on = pcall(WorldToScreen, p)
+            if not ok or s == nil then return nil end
+            if type(s) == "number" and type(on) == "number" then return Vector2.new(s, on) end  -- x, y form
+            if on == false then return nil end
+            return s
+        end
+    end
+    local cam = try(IO.curCam, Workspace)
+    if not cam then return nil end
+    local ok, cf, vp, fov = pcall(function() return cam.CFrame, cam.ViewportSize, cam.FieldOfView end)
+    if not ok or not cf or not vp or type(fov) ~= "number" then return nil end
+    local pos, look, right, up = cf.Position, cf.LookVector, cf.RightVector, cf.UpVector
+    local scale = (vp.Y / 2) / math.tan(math.rad(fov) / 2)
+    VIS.mode = "camera math"
+    return function(p)
+        local d = p - pos
+        local z = d:Dot(look)
+        if z < 0.1 then return nil end
+        return Vector2.new(vp.X / 2 + d:Dot(right) / z * scale, vp.Y / 2 - d:Dot(up) / z * scale)
+    end
 end
 
 -- circle on the ground around c; segments behind the killer are dimmed when the
 -- "only when killer faces me" check is on (the parry cannot fire from there)
-local function drawRing(slot, c, r, col, look, dim)
+local function drawRing(proj, slot, c, r, col, look, dim)
     local ring = DR.rings[slot]
     if not ring then ring = {} DR.rings[slot] = ring end
     local lx, lz, hasLook = 0, 0, false
@@ -461,7 +490,7 @@ local function drawRing(slot, c, r, col, look, dim)
     local pts = {}
     for i = 0, RING_N do
         local a = i / RING_N * math.pi * 2
-        pts[i] = w2s(c + Vector3.new(math.cos(a) * r, -2.5, math.sin(a) * r))
+        pts[i] = proj(c + Vector3.new(math.cos(a) * r, -2.5, math.sin(a) * r))
     end
     for i = 1, RING_N do
         local ln = ring[i]
@@ -474,19 +503,22 @@ local function drawRing(slot, c, r, col, look, dim)
                     local am = (i - 0.5) / RING_N * math.pi * 2
                     if lx * math.cos(am) + lz * math.sin(am) < -0.1 then alpha = 0.3 end
                 end
-                ln.From, ln.To, ln.Color, ln.Thickness, ln.Transparency, ln.Visible = a, b, col, 2, alpha * dim, true
+                local ok, err = pcall(setLine, ln, a, b, col, alpha * dim)
+                if not ok then VIS.info = "line error: " .. tostring(err) end
             else
-                ln.Visible = false
+                pcall(setVis, ln, false)
             end
         end
     end
 end
 
 function PP.drawStep()
-    if Drawing == nil or type(WorldToScreen) ~= "function" then return end
+    if Drawing == nil then VIS.info = "no Drawing API" return end
+    local proj = makeProjector()
+    if not proj then VIS.info = "can't project to screen (no WorldToScreen / camera)" PP.hideVis() return end
     local myRoot = PP.myRoot()
     local mp = myRoot and try(IO.pos, myRoot)
-    if not mp then PP.hideVis() return end
+    if not mp then VIS.info = "waiting for character" PP.hideVis() return end
 
     local r = CFG.range
     local slot, used = 0, {}
@@ -499,19 +531,24 @@ function PP.drawStep()
             local look = cf and cf.LookVector
             slot = slot + 1
             used[slot] = true
-            drawRing(slot, t.pos, r, col, look, 1)
+            drawRing(proj, slot, t.pos, r, col, look, 1)
             -- the parry also fires if you are inside the circle at the predicted spot
             if (pk - t.pos).Magnitude > 1 then
                 slot = slot + 1
                 used[slot] = true
-                drawRing(slot, pk, r, col, look, 0.45)
+                drawRing(proj, slot, pk, r, col, look, 0.45)
             end
         end
     end
     for k, ring in pairs(DR.rings) do
         if not used[k] then
-            for _, d in pairs(ring) do pcall(function() d.Visible = false end) end
+            for _, d in pairs(ring) do pcall(setVis, d, false) end
         end
+    end
+    if slot == 0 then
+        VIS.info = "no killer within " .. SCAN_RANGE .. " studs"
+    elseif not VIS.info:find("error", 1, true) then
+        VIS.info = "drawing " .. slot .. " ring(s) via " .. VIS.mode
     end
 end
 
@@ -535,6 +572,15 @@ local function buildMenu()
 
     local okWin, w = pcall(Library.CreateWindow, Library, {
         title = "VD Auto Parry", subtitle = "Matcha", size = { 680, 500 }, folder = "vd-auto-parry",
+        -- let the game keep getting input (movement, camera) while you use the menu;
+        -- only block it while a textbox / key bind / search box is actually taking keys
+        captureInput = function()
+            local w = win
+            if not w then return false end
+            if w.typing ~= nil or w.listening ~= nil then return true end
+            local dd = w.openDrop
+            return dd ~= nil and dd.isSearch ~= nil and dd:isSearch() == true
+        end,
         onUnload = function() if _G.__VDPARRY and _G.__VDPARRY.unload then pcall(_G.__VDPARRY.unload) end end,
     })
     if not okWin or not w then
@@ -621,9 +667,11 @@ task.spawn(function()
     while live() do
         local wait = 0.1
         if CFG.vis and CFG.on then
-            pcall(PP.drawStep)
+            local ok, err = pcall(PP.drawStep)
+            if not ok then VIS.info = "error: " .. tostring(err) end
             wait = 0.033
         else
+            VIS.info = CFG.vis and "enable Auto Parry to draw" or "off"
             pcall(PP.hideVis)
         end
         task.wait(wait)
@@ -641,7 +689,7 @@ _G.__VDPARRY = {
         _G.__VDPARRY = nil
     end,
     status = function()
-        return { state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason }
+        return { state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason, vis = VIS.info }
     end,
     -- e.g. set("on", true), set("range", 10)
     set = function(key, value)
