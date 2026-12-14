@@ -1,25 +1,28 @@
 --[[
-  VD Auto Parry  (Violence District, Matcha)  -  Wraith-UI menu
+  VD Auto Parry  (Violence District, Matcha)  -  Matcha's built-in UI
 
   Trigger: the killer's AC_AllowedSpeed enters 20..40 (the swing; it appears a poll
   before the stab flag). Press: right click. No remote is ever fired.
 
   Decision at the swing:
-    * the killer's position is projected forward by "Killer prediction" (+ half your
-      ping when "Compensate ping" is on); it parries if the killer is inside
+    * range: the killer's position is projected forward by "Killer prediction" (+ half
+      your ping when "Compensate ping" is on); it parries if the killer is inside
       "Range" either right now or at that predicted spot
+    * facing: optionally only when the killer faces you
+    * line of sight: two rays killer -> you (chest and head height) through
+      Workspace:Raycast. Characters and non-collidable parts are ignored; window / glass
+      parts count as walls. If both rays are blocked the parry does NOT fire
     * "Humanize" adds a random 0..N ms delay before the press
-    * "Visualize parry" (only while Auto Parry is enabled) draws one white circle on
-      the ground around the killer with radius = Range, from any distance; it turns
-      red while you are inside it. With "Only when killer faces me" on, only the arc in
-      front of the killer is drawn. Redraws every frame (~120 Hz cap). If it draws
-      nothing, _G.__VDPARRY.status().vis says why (and how many fps it is drawing at).
-    * the Enable toggle has an optional key (click the key box to bind; Esc cancels,
-      Backspace clears) and a key mode: Toggle / Hold / Always
 
-  Cost: nothing runs per frame. Killers are rescanned every 1-3 s, distances are
-  cached (20 Hz near, 5 Hz far), the swing read only happens for a killer inside scan
-  range while the parry is available. The visualizer only works while it is on.
+  Every keybind sits on its own toggle (Matcha's Keybind widget):
+    Enable Auto Parry + key     Visualize parry + key
+  Left-click a key box to bind, right-click to pick Toggle / Hold / Always / Click.
+  With no key bound the toggle alone decides. Both are added to Matcha's hotkey overlay.
+
+  Cost: nothing runs per frame except the optional visualizer. Killers are rescanned
+  every 1-3 s, distances are cached (20 Hz near, 5 Hz far), the swing read only happens
+  for a killer inside scan range while the parry is available, and the line-of-sight
+  rays only run at a swing (cached for 40 ms).
 ]]
 
 if _G.__VDPARRY and type(_G.__VDPARRY.unload) == "function" then pcall(_G.__VDPARRY.unload) end
@@ -27,9 +30,7 @@ if _G.__VDPARRY and type(_G.__VDPARRY.unload) == "function" then pcall(_G.__VDPA
 local TOKEN = {}
 _G.__VDPARRY_TOKEN = TOKEN
 
-local UI_URL = "https://raw.githubusercontent.com/onlywraith/Wraith-UI/main/main.lua"
-
-local clock, max = os.clock, math.max
+local clock = os.clock
 
 local function getService(name)
     for _ = 1, 4 do
@@ -69,8 +70,18 @@ local running = true
 local function live() return running and _G.__VDPARRY_TOKEN == TOKEN end
 
 local CFG = {
-    on = false, range = 9.5, pred = 0.25, humanize = 40, health = 50,
-    face = true, vault = true, ping = true, vis = false,
+    on = false, range = 9.5, pred = 0.25, humanize = 40, health = 50, cd = 0.45,
+    los = true, losWindows = true, face = true, vault = true, chase = false, ping = true,
+    vis = false, thick = 2, cols = false, notify = true, log = false,
+}
+
+-- widget ids (Matcha's UI.GetValue / UI.SetValue use these)
+local ID = {
+    on = "vp_on", onKb = "vp_on_kb", range = "vp_range", pred = "vp_pred", humanize = "vp_human",
+    health = "vp_health", cd = "vp_cd", los = "vp_los", losWindows = "vp_losw", face = "vp_face",
+    vault = "vp_vault", chase = "vp_chase", ping = "vp_ping",
+    vis = "vp_vis", visKb = "vp_vis_kb", thick = "vp_thick", cols = "vp_cols", colA = "vp_cola", colB = "vp_colb",
+    notify = "vp_notify", log = "vp_log",
 }
 
 -- named readers: pcall(function() ... end) allocates a closure per call ------
@@ -88,6 +99,11 @@ local IO = {
     character = function(p) return p.Character end,
     curCam = function(w) return w.CurrentCamera end,
     health = function(h) return h.Health, h.MaxHealth end,
+    userId = function(p) return p.UserId end,
+    canCollide = function(p) return p.CanCollide end,
+    hitInstance = function(r) return r.Instance end,
+    hitPos = function(r) return r.Position end,
+    ray = function(w, o, d) return w:Raycast(o, d) end,
 }
 
 local function try(f, a, b)
@@ -106,12 +122,20 @@ local function addr(inst)
     if type(a) == "number" and a ~= 0 then return a end
     return nil
 end
+local function same(a, b)
+    if a == nil or b == nil then return false end
+    if a == b then return true end
+    local x, y = addr(a), addr(b)
+    return x ~= nil and x == y
+end
 
 -- state -----------------------------------------------------------------------
 local PP = {
     state = "off", presses = 0, lands = 0, lastPress = -100,
     targets = {}, gate = { ok = false, reason = "starting", at = -1 },
     nextScan = 0, nextDist = 0, stateAt = 0,
+    losInfo = "--", keyPaused = false,
+    txt0 = "", txt1 = "", txt2 = "", txt3 = "", txt4 = "",
 }
 
 -- Attributes only a KILLER character carries (Stalking is out: survivors carry it).
@@ -121,7 +145,12 @@ local SELF_ATTRS = { "ParrySpent", "ParryLands", "Parry", "RoundScriptsActive", 
 local ACTIONS = { "action", "isVaulting", "isSliding", "isDroppingPallet", "isRepairing", "isHealing", "isUnhooking", "isExiting" }
 local VAULT = { "isVaulting", "IsVaulting", "Vaulting", "vaultending" }
 local BLOCKED = { "Knocked", "IsHooked", "IsCarried", "IsDead", "Trapped" }
+local WINDOW_WORDS = { "window", "glass" }
 local SCAN_RANGE = 70
+
+local function log(msg)
+    if CFG.log then print("[VDParry] " .. msg) end
+end
 
 -- your character, without trusting Players or the camera subject ----------------
 function PP.myChar()
@@ -156,6 +185,11 @@ function PP.myRoot()
     local ch = PP.myChar()
     if ch then PP.rootCache = try(IO.find, ch, "HumanoidRootPart") end
     return PP.rootCache
+end
+
+function PP.myUserId()
+    if PP.uid == nil then PP.uid = try(IO.userId, lp) or false end
+    return PP.uid or nil
 end
 
 -- killers live in Workspace (Players:GetPlayers is empty mid-round) -------------
@@ -267,7 +301,7 @@ function PP.press(reason)
         return false
     end
     local now = clock()
-    if now - PP.lastPress < 0.45 then return false end
+    if now - PP.lastPress < CFG.cd then return false end
     PP.lastPress = now
     PP.presses = PP.presses + 1
     PP.state, PP.stateAt = "pressed: " .. tostring(reason), now
@@ -281,6 +315,7 @@ function PP.press(reason)
         if lands == 1 or lands == true then
             PP.lands = PP.lands + 1
             PP.state, PP.stateAt = "parried", clock()
+            log("parry landed")
         end
     end)
     return true
@@ -307,8 +342,83 @@ function PP.predicted(t, kp)
     return kp + v * pt
 end
 
+-- line of sight ----------------------------------------------------------------------
+local function windowish(inst)
+    local cur = inst
+    for _ = 1, 4 do
+        if not cur then break end
+        local n = string.lower(tostring(try(IO.name, cur) or ""))
+        for i = 1, #WINDOW_WORDS do
+            if n:find(WINDOW_WORDS[i], 1, true) then return true end
+        end
+        cur = try(IO.parent, cur)
+    end
+    return false
+end
+
+-- true = this hit blocks the killer's view of you, false = ignore it, nil = can't tell
+function PP.classify(res, kChar, mChar)
+    local inst = try(IO.hitInstance, res)
+    if not inst then return nil end
+    -- characters (the killer, you, other survivors) never block
+    local cur = inst
+    for _ = 1, 8 do
+        if not cur then break end
+        if same(cur, kChar) or same(cur, mChar) then return false end
+        if try(IO.cls, cur) == "Model" and try(IO.findClass, cur, "Humanoid") then return false end
+        cur = try(IO.parent, cur)
+    end
+    local nm = tostring(try(IO.name, inst) or "?")
+    if CFG.losWindows and windowish(inst) then return true, nm end
+    if try(IO.canCollide, inst) == false then return false end  -- triggers / decoration
+    return true, nm
+end
+
+-- one ray; returns clear, blockerName
+function PP.rayClear(from, to, kChar, mChar)
+    local dir = to - from
+    local dist = dir.Magnitude
+    if dist < 4 then return true end
+    local unit = dir / dist
+    local origin = from + unit * 1.5       -- start past the killer's own body
+    local remaining = dist - 2.5           -- and stop short of yours
+    if remaining <= 0.5 then return true end
+    for _ = 1, 10 do
+        local ok, res = pcall(IO.ray, Workspace, origin, unit * remaining)
+        if not ok then PP.losFault = "raycast error" return true end
+        if not res then return true end
+        local blocks, nm = PP.classify(res, kChar, mChar)
+        if blocks == nil then PP.losFault = "raycast result unreadable" return true end
+        if blocks then return false, nm end
+        local hp = try(IO.hitPos, res)
+        if not hp then return true end
+        remaining = remaining - ((hp - origin).Magnitude + 0.05)
+        if remaining <= 0.1 then return true end
+        origin = hp + unit * 0.05
+    end
+    return true
+end
+
+-- killer can see you if either the chest-height or the head-height ray is clear.
+-- Any raycast problem fails open (never blocks the parry). Cached for 40 ms.
+function PP.hasLOS(t, kp, mp)
+    local now = clock()
+    if t.losAt and now - t.losAt < 0.04 then return t.losOk, t.losWhy end
+    PP.losFault = nil
+    local mChar = PP.myChar()
+    local clear, why = PP.rayClear(kp, mp, t.char, mChar)
+    if not clear then
+        local up = Vector3.new(0, 1.5, 0)
+        local c2, w2 = PP.rayClear(kp + up, mp + up, t.char, mChar)
+        if c2 then clear, why = true, nil else why = why or w2 end
+    end
+    t.losAt, t.losOk, t.losWhy = now, clear, why
+    PP.losInfo = PP.losFault or (clear and "clear" or ("blocked by " .. tostring(why or "?")))
+    return clear, why
+end
+
 -- press after the humanize delay
-function PP.fire(t)
+function PP.fire(t, dist)
     local delay = 0
     if CFG.humanize > 0 then delay = math.random() * CFG.humanize / 1000 end
     local function go()
@@ -316,7 +426,9 @@ function PP.fire(t)
             task.wait(delay)
             if not live() then return end
         end
-        PP.press("windup")
+        if PP.press("windup") then
+            if CFG.log then log(string.format("pressed (dist %.1f, delay %d ms, los %s)", dist, math.floor(delay * 1000), PP.losInfo)) end
+        end
     end
     if delay > 0 then task.spawn(go) else go() end
 end
@@ -338,6 +450,12 @@ function PP.windup(t, myRoot)
         end
     end
     if t.windupFired then return end
+    if CFG.chase then
+        -- skip killers that are chasing someone else (no chase target = still parry)
+        local chase = attr(t.char, "ChaseTargetUserId")
+        local me = PP.myUserId()
+        if type(chase) == "number" and chase > 0 and me and chase ~= me then return end
+    end
     -- exact distance at the moment of the swing, not the cached one
     local kp, mp = try(IO.pos, t.root), try(IO.pos, myRoot)
     if not kp or not mp then return end
@@ -345,13 +463,20 @@ function PP.windup(t, myRoot)
     local dp = (PP.predicted(t, kp) - mp).Magnitude
     if math.min(d, dp) > CFG.range then return end
     if CFG.face and not PP.facing(t.root, myRoot) then return end
+    if CFG.los then
+        local clear, why = PP.hasLOS(t, kp, mp)
+        if not clear then
+            PP.state, PP.stateAt = "no line of sight (" .. tostring(why or "?") .. ")", clock()
+            return
+        end
+    end
     t.windupFired = true
-    PP.fire(t)
+    PP.fire(t, d)
 end
 
 -- returns how long to sleep before the next step
 function PP.step()
-    if not CFG.on then PP.state = "off" return 0.25 end
+    if not CFG.on then PP.state = "off" return 0.03 end
     local now = clock()
     if now >= PP.nextScan then
         -- a known killer rarely changes: rescan slowly while one is tracked
@@ -422,8 +547,8 @@ end
 local DR = { rings = {} }
 local VIS = { info = "off", mode = "?", shown = false, fps = 0, n = 0, t0 = 0 }
 local RING_N = 24
-local COL_COLD = Color3.fromRGB(255, 255, 255)
-local COL_HOT = Color3.fromRGB(255, 70, 70)
+local DEF_COLD, DEF_HOT = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 70, 70)
+local CUS = { cold = DEF_COLD, hot = DEF_HOT, ver = 0 }
 
 -- precomputed circle: vertex i at angle i/N, segment i's midpoint at angle (i-0.5)/N
 local COS, SIN, COSM, SINM = {}, {}, {}, {}
@@ -504,10 +629,10 @@ local function getProjector()
     end
 end
 
-local function drawRing(proj, slot, c, r, hot, look)
+local function drawRing(proj, slot, c, r, hot, look, cold, hotc, ckey)
     local ring = DR.rings[slot]
     if not ring then
-        ring = { lines = {}, vis = {}, hot = {} }
+        ring = { lines = {}, vis = {}, ck = {}, th = {} }
         DR.rings[slot] = ring
     end
     -- which segments to draw: all of them, or only the ones in front of the killer
@@ -529,21 +654,26 @@ local function drawRing(proj, slot, c, r, hot, look)
             PTS[i] = false
         end
     end
+    local key = ckey * 2 + (hot and 1 or 0)
+    local thick = CFG.thick
     for i = 1, RING_N do
         local ln = ring.lines[i]
         if not ln then
             ln = mk("Line")
             if not ln then return end
-            pcall(setThick, ln, 2)
             ring.lines[i] = ln
         end
         local a, b = PTS[i - 1], PTS[i]
         if SHOW[i] and a and b then
             local ok, err = pcall(setFT, ln, a, b)
             if not ok then VIS.info = "line error: " .. tostring(err) end
-            if ring.hot[i] ~= hot then
-                pcall(setColor, ln, hot and COL_HOT or COL_COLD)
-                ring.hot[i] = hot
+            if ring.ck[i] ~= key then
+                pcall(setColor, ln, hot and hotc or cold)
+                ring.ck[i] = key
+            end
+            if ring.th[i] ~= thick then
+                pcall(setThick, ln, thick)
+                ring.th[i] = thick
             end
             if ring.vis[i] ~= true then
                 pcall(setVis, ln, true)
@@ -565,6 +695,8 @@ function PP.drawStep()
     if not mp then VIS.info = "waiting for character" PP.hideVis() return end
 
     local r = CFG.range
+    local cold, hotc, ckey = DEF_COLD, DEF_HOT, 0
+    if CFG.cols then cold, hotc, ckey = CUS.cold, CUS.hot, 1 + CUS.ver end
     local slot = 0
     for _, t in pairs(PP.targets) do
         local kp = t.root and try(IO.pos, t.root) or nil  -- fresh every frame, any distance
@@ -573,7 +705,7 @@ function PP.drawStep()
             local hot = math.min((kp - mp).Magnitude, (pk - mp).Magnitude) <= r
             local cf = try(IO.cframe, t.root)
             slot = slot + 1
-            drawRing(proj, slot, kp, r, hot, cf and cf.LookVector)
+            drawRing(proj, slot, kp, r, hot, cf and cf.LookVector, cold, hotc, ckey)
         end
     end
     for k, ring in pairs(DR.rings) do
@@ -586,105 +718,168 @@ function PP.drawStep()
     end
 end
 
--- menu (Wraith-UI) -------------------------------------------------------------------
-local win, parryBind, modeDD
-local FLAGS = {
-    on = "vp_on", range = "vp_range", pred = "vp_pred", humanize = "vp_human", health = "vp_health",
-    face = "vp_face", vault = "vp_vault", ping = "vp_ping", vis = "vp_vis",
-}
+-- Matcha UI --------------------------------------------------------------------------
+local M = _G.UI or UI
+local TAB = "VD Auto Parry"
+local KBW = {}  -- latest Keybind widget per id (the tab function re-runs every frame)
 
-local function buildMenu()
-    local okLib, Library = pcall(function()
-        local src = game:HttpGet(UI_URL)
-        loadstring(src)()
-        return _G.matchaui
+local function uiOk()
+    return M ~= nil and type(M.GetValue) == "function"
+end
+
+local function uiGet(id)
+    if not uiOk() then return nil end
+    local ok, v = pcall(M.GetValue, id)
+    if ok then return v end
+    return nil
+end
+
+-- calls obj:name(...) only if it exists, never errors
+local function opt(obj, name, ...)
+    if obj == nil then return end
+    local okF, f = pcall(function() return obj[name] end)
+    if okF and type(f) == "function" then pcall(f, obj, ...) end
+end
+
+-- a toggle that owns a keybind is active when: the toggle is on AND (no key bound, the
+-- mode is "always", or the keybind itself is currently active)
+local function hotkeyActive(togId, kbId)
+    local on = uiGet(togId)
+    if on ~= true then return false, false end
+    local kb = KBW[kbId]
+    if kb == nil then return true, false end
+    local okK, key = pcall(function() return kb:GetKey() end)
+    local okN, nm = pcall(function() return kb:GetKeyName() end)
+    local unbound = (okK and (key == nil or key == 0)) or (okN and nm == "none")
+    if unbound then return true, false end
+    local okT, ty = pcall(function() return kb:GetType() end)
+    if okT and ty == "always" then return true, false end
+    local active = uiGet(kbId) == true
+    return active, not active
+end
+
+local function drawTab(tab)
+    -- Auto Parry ------------------------------------------------------------
+    local sec = tab:Section("Auto Parry", "Left")
+    sec:Toggle(ID.on, "Enable Auto Parry", false)
+    KBW[ID.onKb] = sec:Keybind(ID.onKb, 0, "toggle")
+    opt(KBW[ID.onKb], "AddToHotkey", "Auto Parry", ID.on)
+    opt(sec, "Tip", "Left-click the key to bind, right-click for Toggle / Hold / Always. No key = the toggle decides.")
+    sec:SliderFloat(ID.range, "Range (studs)", 3, 20, 9.5, "%.1f")
+    sec:SliderInt(ID.pred, "Killer prediction (ms)", 0, 500, 250)
+    opt(sec, "Tip", "Projects the killer forward before the range check. Raise it if you parry late.")
+    sec:SliderInt(ID.humanize, "Humanize (max ms)", 0, 200, 40)
+    sec:SliderInt(ID.health, "Min health % to parry", 0, 100, 50)
+    sec:SliderInt(ID.cd, "Press cooldown (ms)", 100, 1000, 450)
+    sec:Toggle(ID.los, "Require line of sight", true)
+    opt(sec, "Tip", "Skips swings when walls / windows block the killer's view of you.")
+    sec:Toggle(ID.losWindows, "Windows block line of sight", true)
+    sec:Toggle(ID.face, "Only when killer faces me", true)
+    sec:Toggle(ID.vault, "Ignore killer vaults", true)
+    sec:Toggle(ID.chase, "Only when killer isn't chasing someone else", false)
+    sec:Toggle(ID.ping, "Compensate ping", true)
+
+    -- Visuals ---------------------------------------------------------------
+    local vs = tab:Section("Visuals", "Right")
+    vs:Toggle(ID.vis, "Visualize parry", false)
+    KBW[ID.visKb] = vs:Keybind(ID.visKb, 0, "toggle")
+    opt(KBW[ID.visKb], "AddToHotkey", "Visualize parry", ID.vis)
+    opt(vs, "Tip", "Circle on the ground around the killer = your parry range. Needs Auto Parry on.")
+    vs:SliderInt(ID.thick, "Ring thickness", 1, 6, 2)
+    vs:Toggle(ID.cols, "Custom ring colors", false)
+    opt(vs, "ColorPicker2", ID.colA, { 1, 1, 1, 1 }, ID.colB, { 1, 0.27, 0.27, 1 }, function(c1, a1, c2, a2)
+        CUS.cold, CUS.hot, CUS.ver = c1, c2, CUS.ver + 1
     end)
-    if not okLib or type(Library) ~= "table" then
-        pcall(notify, "VD Auto Parry: UI failed to load (script still runs, use _G.__VDPARRY.set)", "Matcha", 5)
-        return
-    end
+    opt(vs, "Tip", "Left color: killer out of reach. Right color: you are inside the zone.")
 
-    local okWin, w = pcall(Library.CreateWindow, Library, {
-        title = "VD Auto Parry", subtitle = "Matcha", size = { 680, 500 }, folder = "vd-auto-parry",
-        -- let the game keep getting input (movement, camera) while you use the menu;
-        -- only block it while a textbox / key bind / search box is actually taking keys
-        captureInput = function()
-            local w = win
-            if not w then return false end
-            if w.typing ~= nil or w.listening ~= nil then return true end
-            local dd = w.openDrop
-            return dd ~= nil and dd.isSearch ~= nil and dd:isSearch() == true
-        end,
-        onUnload = function() if _G.__VDPARRY and _G.__VDPARRY.unload then pcall(_G.__VDPARRY.unload) end end,
-    })
-    if not okWin or not w then
-        pcall(notify, "VD Auto Parry: could not create the menu", "Matcha", 5)
-        return
-    end
-    win = w
-
-    local tab = win:AddTab("Auto Parry", "shield")
-    local left = tab:AddLeftGroup("Auto Parry")
-    local right = tab:AddRightGroup("Options")
-
-    local tgl = left:AddToggle({
-        text = "Enable Auto Parry", flag = FLAGS.on, default = false,
-        callback = function(v) CFG.on = v end,
-    })
-    -- optional key on the toggle; key mode lives in the dropdown below
-    parryBind = tgl:AddKeybind({ flag = "vp_key", default = "None", mode = "toggle", bindName = "Auto Parry" })
-
-    modeDD = left:AddDropdown({
-        text = "Key mode", flag = "vp_keymode", values = { "Toggle", "Hold", "Always" }, default = "Toggle", search = false,
-        callback = function(v)
-            if parryBind and type(v) == "string" then pcall(parryBind.SetMode, parryBind, string.lower(v)) end
-        end,
-    })
-    left:AddSlider({
-        text = "Range (studs)", flag = FLAGS.range, min = 3, max = 20, step = 0.5, default = 9.5,
-        callback = function(v) CFG.range = v end,
-    })
-    left:AddSlider({
-        text = "Killer prediction (ms)", flag = FLAGS.pred, min = 0, max = 500, step = 5, default = 250, suffix = " ms",
-        callback = function(v) CFG.pred = v / 1000 end,
-    })
-    left:AddSlider({
-        text = "Humanize (max ms)", flag = FLAGS.humanize, min = 0, max = 200, step = 1, default = 40, suffix = " ms",
-        callback = function(v) CFG.humanize = v end,
-    })
-    left:AddSlider({
-        text = "Min health % to parry", flag = FLAGS.health, min = 0, max = 100, step = 1, default = 50, suffix = "%",
-        callback = function(v) CFG.health = v end,
-    })
-
-    right:AddToggle({ text = "Visualize parry", flag = FLAGS.vis, default = false, callback = function(v) CFG.vis = v end })
-    right:AddToggle({ text = "Only when killer faces me", flag = FLAGS.face, default = true, callback = function(v) CFG.face = v end })
-    right:AddToggle({ text = "Ignore killer vaults", flag = FLAGS.vault, default = true, callback = function(v) CFG.vault = v end })
-    right:AddToggle({ text = "Compensate ping", flag = FLAGS.ping, default = true, callback = function(v) CFG.ping = v end })
-    right:AddLabel({ text = "Click the key box on the Enable row to bind.\nEsc cancels, Backspace clears." })
-
-    win:AddSettingsTab()
+    -- Info & QoL ------------------------------------------------------------
+    local qs = tab:Section("Info & QoL", "Right")
+    opt(qs, "Text", PP.txt0)
+    opt(qs, "Text", PP.txt1)
+    opt(qs, "Text", PP.txt2)
+    opt(qs, "Text", PP.txt3)
+    opt(qs, "Text", PP.txt4)
+    opt(qs, "Spacing")
+    qs:Toggle(ID.notify, "Notify when a hotkey changes a toggle", true)
+    qs:Toggle(ID.log, "Log parries to console", false)
+    opt(qs, "Button", "Reset stats", function() PP.presses, PP.lands = 0, 0 end)
+    opt(qs, "Button", "Unload script", function()
+        task.spawn(function()
+            task.wait(0.05)
+            if _G.__VDPARRY and _G.__VDPARRY.unload then pcall(_G.__VDPARRY.unload) end
+        end)
+    end)
 end
 
--- keep the dropdown in step if the mode is cycled by right-clicking the key box
-local function syncModeDropdown()
-    if not (parryBind and modeDD) then return end
-    local m = parryBind:GetMode()
-    if type(m) ~= "string" then return end
-    local want = string.upper(string.sub(m, 1, 1)) .. string.sub(m, 2)
-    if modeDD.value ~= want then pcall(modeDD.Set, modeDD, want, true) end
+if M ~= nil and type(M.AddTab) == "function" then
+    pcall(M.AddTab, TAB, function(tab)
+        local ok, err = pcall(drawTab, tab)
+        if not ok and PP.uiErr == nil then
+            PP.uiErr = tostring(err)
+            print("[VDParry] menu error: " .. PP.uiErr)
+        end
+    end)
+else
+    pcall(notify, "VD Auto Parry: Matcha UI not found (use _G.__VDPARRY.set)", "Matcha", 5)
 end
 
-buildMenu()
+-- menu values -> CFG, ~10 times a second (sliders and plain toggles)
+local SYNC = {
+    { "range" }, { "pred", 0.001 }, { "humanize" }, { "health" }, { "cd", 0.001 }, { "thick" },
+    { "los" }, { "losWindows" }, { "face" }, { "vault" }, { "chase" }, { "ping" }, { "cols" }, { "notify" }, { "log" },
+}
+local function syncMenu()
+    if not uiOk() then return end
+    for i = 1, #SYNC do
+        local e = SYNC[i]
+        local v = uiGet(ID[e[1]])
+        if type(v) == "number" then CFG[e[1]] = v * (e[2] or 1)
+        elseif type(v) == "boolean" then CFG[e[1]] = v end
+    end
+end
 
--- main thread: parry step on its own cadence ------------------------------------------
+-- hotkey-driven toggles: evaluated every loop so Hold mode reacts instantly
+local lastOn, lastVis
+local function updateHotkeys()
+    if not uiOk() then return end
+    local on, paused = hotkeyActive(ID.on, ID.onKb)
+    local vis = hotkeyActive(ID.vis, ID.visKb)
+    CFG.on, CFG.vis, PP.keyPaused = on, vis, paused
+    if CFG.notify then
+        if lastOn ~= nil and on ~= lastOn then pcall(notify, "Auto Parry " .. (on and "ON" or "OFF"), "VD Auto Parry", 2) end
+        if lastVis ~= nil and vis ~= lastVis then pcall(notify, "Visualize parry " .. (vis and "ON" or "OFF"), "VD Auto Parry", 2) end
+    end
+    lastOn, lastVis = on, vis
+end
+
+-- the Info section text, rebuilt 4 times a second
+local function buildStatus()
+    PP.txt0 = "Auto Parry: " .. (CFG.on and "ON" or (PP.keyPaused and "OFF (press your key)" or "OFF"))
+    PP.txt1 = "State: " .. tostring(PP.state)
+    PP.txt2 = string.format("Pressed %d | Landed %d", PP.presses, PP.lands)
+    local nearest
+    if CFG.on then
+        for _, t in pairs(PP.targets) do
+            if t.dist and (not nearest or t.dist < nearest) then nearest = t.dist end
+        end
+    end
+    PP.txt3 = "Killers: " .. nTargets() .. (nearest and string.format(" | nearest %.0f studs", nearest) or "")
+    PP.txt4 = "Line of sight: " .. tostring(PP.losInfo)
+end
+
+-- main thread: hotkeys + menu sync + the parry step on its own cadence ------------------
 task.spawn(function()
-    local nextSync = 0
+    local nextSync, nextStatus = 0, 0
     while live() do
         local now = clock()
         if now >= nextSync then
-            nextSync = now + 0.25
-            syncModeDropdown()
+            nextSync = now + 0.1
+            syncMenu()
+        end
+        updateHotkeys()
+        if now >= nextStatus then
+            nextStatus = now + 0.25
+            buildStatus()
         end
         local ok, wait = pcall(PP.step)
         if not ok then
@@ -740,17 +935,20 @@ _G.__VDPARRY = {
         running = false
         if hb then pcall(function() hb:Disconnect() end) end
         pcall(PP.removeVis)
-        if win then pcall(win.Destroy, win) end
+        if M ~= nil and type(M.RemoveTab) == "function" then pcall(M.RemoveTab, TAB) end
         _G.__VDPARRY = nil
     end,
     status = function()
-        return { state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason, vis = VIS.info .. " @ " .. VIS.fps .. " fps" }
+        return {
+            state = PP.state, presses = PP.presses, lands = PP.lands, killers = nTargets(), gate = PP.gate.reason,
+            los = PP.losInfo, vis = VIS.info .. " @ " .. VIS.fps .. " fps",
+        }
     end,
-    -- e.g. set("on", true), set("range", 10)
+    -- e.g. set("on", true), set("range", 10), set("pred", 300)  (sliders use the menu's units)
     set = function(key, value)
-        local flag = FLAGS[key]
-        if flag and win then
-            pcall(win.SetValue, win, flag, value)
+        local id = ID[key]
+        if id and uiOk() and type(M.SetValue) == "function" then
+            pcall(M.SetValue, id, value)
         elseif CFG[key] ~= nil then
             CFG[key] = value
         end
