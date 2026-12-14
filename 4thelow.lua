@@ -250,7 +250,7 @@ local attackDefaults = {Windup = 0, Linger = .8, Height = 7}
 local parrySafety = .1
 local localRadius = 1.5
 local localHalfHeight = 2.5
-local parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = .3}
+local parryTuning = {Prediction = .1, Range = 6.9, HumanizeMs = 40, PastTime = .3, VaultMargin = 5}
 parryTuning.KeyOn, parryTuning.WasDown = false, false
 function parryTuning.Key()
     local window = moonwalk.Window
@@ -1272,6 +1272,20 @@ function parry.CheckLunge(now)
     end
 end
 
+-- True when a point is within `margin` studs of any known window (vaults only happen at windows)
+function parry.NearWindow(position, margin)
+    if margin <= 0 then return false end
+    for _, pose in windows do
+        local offset = position - pose.Position
+        local half = pose.Size / 2
+        local dx = math.max(math.abs(offset:Dot(pose.Right)) - half.X, 0)
+        local dy = math.max(math.abs(offset:Dot(pose.Up)) - half.Y, 0)
+        local dz = math.max(math.abs(offset:Dot(pose.Look)) - half.Z, 0)
+        if math.sqrt(dx * dx + dy * dy + dz * dz) <= margin then return true end
+    end
+    return false
+end
+
 function parry.CheckSwing(now)
     local killer = parry.Killer
     local character = killer and killer.Character
@@ -1290,6 +1304,11 @@ function parry.CheckSwing(now)
     if killer.SwingFired or now - parry.LastParry < parryCooldown then return end
     local killerPosition, localPosition = parry.KillerPosition, parry.LocalPosition
     if not killerPosition or not localPosition then return end
+    -- killer is at a window while the speed attribute is boosted: treat it as a vault, not a swing
+    if parry.NearWindow(killerPosition, parryTuning.VaultMargin) then
+        killer.SwingFired = true -- stays latched until the attribute leaves 20..40
+        return
+    end
     local offset = localPosition - killerPosition
     local ping = tonumber(GetPingValue()) or 0
     if offset.Magnitude > math.max(parryTuning.Range, 13) + ping * .015 then return end
@@ -2711,7 +2730,7 @@ AddJob("Main", false, function()
             if bZombieESP then UpdateZombiePositions() end
             if bPumpkinESP then UpdatePumpkins(map, tick()) end
             if bInfoHud then UpdateInfoHud(tick()) end
-            if bWindowESP and map and restorePending then
+            if (bWindowESP or bAutoParry) and map and restorePending then
                 restorePending = false
                 if RestoreWindows(map) then
                     stableScans = windowStableScans
@@ -2719,7 +2738,7 @@ AddJob("Main", false, function()
                     windows, windowPaths.Parents = {}, {}
                 end
             end
-            if bWindowESP and map and stableScans < windowStableScans and tick() >= nextWindowScan then
+            if (bWindowESP or bAutoParry) and map and stableScans < windowStableScans and tick() >= nextWindowScan then
                 local count = ScanWindows(map)
                 if count and count >= minimumWindows and count == windowCount then
                     stableScans += 1
@@ -4068,6 +4087,9 @@ if UILib then
     end})
     parrying:slider({Name = "Humanize (max ms)", Flag = "vd_parry_humanize", Min = 0, Max = 200, Default = parryTuning.HumanizeMs, Callback = function(v)
         parryTuning.HumanizeMs = math.clamp(tonumber(v) or 40, 0, 200)
+    end})
+    parrying:slider({Name = "Ignore killer near window (studs)", Flag = "vd_parry_vault", Min = 0, Max = 10, Float = true, Step = .5, Format = "%.1f", Default = parryTuning.VaultMargin, Callback = function(v)
+        parryTuning.VaultMargin = math.clamp(tonumber(v) or 5, 0, 10)
     end})
 
     local aiming = mainTab:section("Veil aimbot")
