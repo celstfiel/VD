@@ -1,7 +1,5 @@
 if game.GameId == 6739698191 then
 
-local function Kaelis()
-
 local generatorColor = Color3.fromRGB(157, 159, 255)
 local palletColor = Color3.fromRGB(255, 140, 0)
 local windowColor = Color3.fromRGB(204, 184, 184)
@@ -45,6 +43,7 @@ local windowStableScans = 1
 local minimumWindows = 3
 local palletPollInterval = .125
 local loopInterval = 1 / 60
+local bDebugStats = false
 local vault = {Enabled = false, Distance = 0, Angle = 180, Speed = 0}
 local moonwalk = {Enabled = false, Mode = "Blatant", DefaultKey = 0x05}
 local bPumpkinESP = false
@@ -54,18 +53,89 @@ local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 
 local O, Offset
+_G.MatchaVDInfo = {}
 do
-    local version = tostring(getrbxversion())
-    local cached = _G.KaelisOffsets
-    local reuse = cached ~= nil and cached.Version == version
-    O = if reuse then cached.Offsets else {}
-    _G.MatchaVDInfo = if reuse then cached.Info else {}
-    local info = _G.MatchaVDInfo
     local offsetCacheFile = "AndrisMatchaVD/offsets.json"
     local manualOffsets = {
         -- Paste values here if the offsets site is down, e.g.
         -- Animator = {ActiveAnimations = 0x0},
     }
+
+    local function DecodeOffsets(body)
+        if type(body) ~= "string" then return nil end
+        body = string.gsub(body, "^[%s\239\187\191]+", "")
+        if string.sub(body, 1, 1) ~= "{" then return nil end
+        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
+        if not ok or type(decoded) ~= "table" then return nil end
+        local offsets = decoded.Offsets or decoded.offsets or decoded
+        if type(offsets) ~= "table" then return nil end
+        local err = offsets.error or offsets.Error or decoded.error or decoded.Error
+        if err then return nil, tostring(err) end
+        local sections = 0
+        for _, value in offsets do
+            if type(value) == "table" then sections += 1 end
+        end
+        if sections == 0 then return nil, "no offset sections in response" end
+        return offsets, nil, decoded.Version or decoded.version
+    end
+
+    local function FetchOffsets()
+        local version = tostring(getrbxversion())
+        local urls = {
+            "https://offsets.imtheo.lol/" .. version .. "/offsets.json",
+            "https://offsets.imtheo.lol/offsets.json",
+        }
+        for _, url in urls do
+            local ok, body = pcall(httpget, url)
+            local offsets, siteError, offsetsVersion
+            if ok then offsets, siteError, offsetsVersion = DecodeOffsets(body) end
+            if offsets then
+                offsetsVersion = tostring(offsetsVersion or version)
+                if offsetsVersion ~= version then
+                    _G.MatchaVDInfo.Stale = true
+                end
+                pcall(function()
+                    if not isfolder("AndrisMatchaVD") then makefolder("AndrisMatchaVD") end
+                    writefile(offsetCacheFile, HttpService:JSONEncode({Version = offsetsVersion, Offsets = offsets}))
+                end)
+                _G.MatchaVDInfo.Web = true
+                return offsets
+            end
+            local reason = if siteError then "site says: " .. siteError elseif ok then "bad response: " .. string.sub(tostring(body), 1, 80) else "request error: " .. tostring(body)
+            _G.MatchaVDInfo.WebError = reason
+        end
+        if isfile(offsetCacheFile) then
+            local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(offsetCacheFile))
+            if ok and type(data) == "table" and type(data.Offsets) == "table" and DecodeOffsets(HttpService:JSONEncode(data)) then
+                _G.MatchaVDInfo.Cache = true
+                if data.Version ~= version then _G.MatchaVDInfo.Stale = true end
+                return data.Offsets
+            end
+        end
+        return {}
+    end
+
+    O = FetchOffsets()
+    -- Offsets found by OffsetFinder for this exact Roblox version win over the web ones
+    pcall(function()
+        local file = "AndrisMatchaVD/found_offsets.json"
+        if not isfile(file) then return end
+        local data = HttpService:JSONDecode(readfile(file))
+        if type(data) ~= "table" or type(data.Offsets) ~= "table" then return end
+        if data.Version ~= tostring(getrbxversion()) then
+            _G.MatchaVDInfo.OldFinder = true
+            return
+        end
+        for section, values in data.Offsets do
+            O[section] = O[section] or {}
+            for key, value in values do O[section][key] = value end
+        end
+        _G.MatchaVDInfo.Finder = true
+    end)
+    for section, values in manualOffsets do
+        O[section] = O[section] or {}
+        for key, value in values do O[section][key] = value end
+    end
 
     local function Number(value)
         if type(value) == "table" then value = value.Offset or value.offset or value.Value or value.value end
@@ -110,98 +180,26 @@ do
         return nil
     end
 
-    if not reuse then
-        local function DecodeOffsets(body)
-            if type(body) ~= "string" then return nil end
-            body = string.gsub(body, "^[%s\239\187\191]+", "")
-            if string.sub(body, 1, 1) ~= "{" then return nil end
-            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
-            if not ok or type(decoded) ~= "table" then return nil end
-            local offsets = decoded.Offsets or decoded.offsets or decoded
-            if type(offsets) ~= "table" then return nil end
-            if offsets.error or offsets.Error or decoded.error or decoded.Error then return nil end
-            local sections = 0
-            for _, value in offsets do
-                if type(value) == "table" then sections += 1 end
-            end
-            if sections == 0 then return nil end
-            return offsets, decoded.Version or decoded.version
-        end
-
-        local function FetchOffsets()
-            local urls = {
-                "https://offsets.imtheo.lol/" .. version .. "/offsets.json",
-                "https://offsets.imtheo.lol/offsets.json",
-            }
-            for _, url in urls do
-                local ok, body = pcall(httpget, url)
-                local offsets, offsetsVersion
-                if ok then offsets, offsetsVersion = DecodeOffsets(body) end
-                if offsets then
-                    if tostring(offsetsVersion or version) ~= version then info.Stale = true end
-                    pcall(function()
-                        if not isfolder("AndrisMatchaVD") then makefolder("AndrisMatchaVD") end
-                        writefile(offsetCacheFile, HttpService:JSONEncode({Version = tostring(offsetsVersion or version), Offsets = offsets}))
-                    end)
-                    info.Web = true
-                    return offsets
-                end
-            end
-            if isfile(offsetCacheFile) then
-                local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(offsetCacheFile))
-                if ok and type(data) == "table" and type(data.Offsets) == "table" and DecodeOffsets(HttpService:JSONEncode(data)) then
-                    info.Cache = true
-                    if data.Version ~= version then info.Stale = true end
-                    return data.Offsets
-                end
-            end
-            return {}
-        end
-
-        local function Merge(source, overwrite)
-            for section, values in source do
-                if type(values) == "table" then
-                    local target = O[section]
-                    if type(target) ~= "table" then
-                        target = {}
-                        O[section] = target
-                    end
-                    for key, value in values do
-                        if overwrite or target[key] == nil then target[key] = value end
-                    end
-                elseif overwrite or O[section] == nil then
-                    O[section] = values
-                end
+    -- Dump every section and key so renamed offsets are easy to find
+    pcall(function()
+        local out, sections = {}, {}
+        for name in O do sections[#sections + 1] = tostring(name) end
+        table.sort(sections)
+        for _, name in sections do
+            local group = O[name]
+            if type(group) == "table" then
+                local keys = {}
+                for key, value in group do keys[#keys + 1] = tostring(key) .. " = " .. tostring(if type(value) == "table" then "{table}" else value) end
+                table.sort(keys)
+                out[#out + 1] = "[" .. name .. "]"
+                for _, line in keys do out[#out + 1] = "    " .. line end
+            else
+                out[#out + 1] = name .. " = " .. tostring(group)
             end
         end
-
-        local function HasAll()
-            return (Offset("Animator", "ActiveAnimations", "ActiveTracks", "PlayingAnimations") or Offset("*", "ActiveAnimations", "ActiveTracks"))
-                and Offset("AnimationTrack", "Animation", "AnimationPtr")
-                and (Offset("Misc", "AnimationId") or Offset("Animation", "AnimationId", "Id") or Offset("*", "AnimationId"))
-                and Offset("Instance", "ChildrenStart", "Children") and Offset("Instance", "ChildrenEnd")
-                and Offset("BasePart", "Primitive") and Offset("Primitive", "Position") and Offset("Primitive", "Rotation")
-                and (Offset("Humanoid", "AutoRotate") or Offset("*", "AutoRotate"))
-        end
-
-        -- Offsets found by OffsetFinder for this exact Roblox version come first
-        pcall(function()
-            local file = "AndrisMatchaVD/found_offsets.json"
-            if not isfile(file) then return end
-            local data = HttpService:JSONDecode(readfile(file))
-            if type(data) ~= "table" or type(data.Offsets) ~= "table" then return end
-            if data.Version ~= version then
-                info.OldFinder = true
-                return
-            end
-            Merge(data.Offsets, true)
-            info.Finder = true
-        end)
-        Merge(manualOffsets, true)
-        -- the website is only asked when something is still missing
-        if not HasAll() then Merge(FetchOffsets(), false) end
-        _G.KaelisOffsets = {Version = version, Offsets = O, Info = info}
-    end
+        if not isfolder("AndrisMatchaVD") then makefolder("AndrisMatchaVD") end
+        writefile("AndrisMatchaVD/offsets_dump.txt", table.concat(out, "\n"))
+    end)
 end
 
 local visibleOffset = 0x345
@@ -214,6 +212,25 @@ local nameOffset = Offset("Instance", "Name") or 0x68
 local primitiveOffset = Offset("BasePart", "Primitive")
 local primitivePositionOffset = Offset("Primitive", "Position")
 local memoryReady = childrenStartOffset and childrenEndOffset and nameOffset and primitiveOffset and primitivePositionOffset and true or false
+
+do
+    local missing = {}
+    local checks = {
+        {"Animator.ActiveAnimations", activeAnimationsOffset},
+        {"AnimationTrack.Animation", trackAnimationOffset},
+        {"Misc.AnimationId", animationIdOffset},
+        {"Instance.ChildrenStart", childrenStartOffset},
+        {"Instance.ChildrenEnd", childrenEndOffset},
+        {"BasePart.Primitive", primitiveOffset},
+        {"Primitive.Position", primitivePositionOffset},
+        {"Primitive.Rotation", Offset("Primitive", "Rotation")},
+        {"Humanoid.AutoRotate", Offset("Humanoid", "AutoRotate") or Offset("*", "AutoRotate")},
+    }
+    for _, check in checks do
+        if not check[2] then missing[#missing + 1] = check[1] end
+    end
+    _G.MatchaVDInfo.Missing = missing
+end
 
 local Players = game:GetService("Players")
 local attackAnimations = {
@@ -268,6 +285,7 @@ local allDrawings = {}
 _G.MatchaVDDrawings = allDrawings
 
 local frame = {}
+local stats = {Loops = 0, LoopTime = 0, Renders = 0, RenderTime = 0, Writes = 0, Lines = 0, Next = 0, Skill = 0, Scans = 0, ScanTime = 0, ScanMax = 0}
 local windows = {}
 local windowPaths = {Parents = {}}
 
@@ -302,6 +320,7 @@ function guard.Problem()
         if type(address) ~= "number" or address <= 0x10000 or address >= 0x7FFFFFFFFFFF then return name .. " can't be read" end
         if address ~= start then return name .. " was rebuilt" end
     end
+    if not workspace.CurrentCamera then return "workspace.CurrentCamera is missing" end
     return nil
 end
 
@@ -319,7 +338,7 @@ function guard.Unload(reason)
     keyrelease(0x20)
     if _G.MatchaVDBlindRestore then _G.MatchaVDBlindRestore() end
     if moonwalk.Window then moonwalk.Window:destroy() end
-    print("[Kaelis] " .. (if _G.KaelisSupervisor then "restarting" else "unloaded") .. ": " .. tostring(reason))
+    print("[Kaelis] unloaded: " .. tostring(reason))
 end
 
 local function Valid(pointer)
@@ -378,7 +397,7 @@ task.spawn(function()
             if not ok then problem = "service check failed: " .. tostring(problem) end
             if problem then
                 failures += 1
-                if failures >= 3 then
+                if failures >= 2 then
                     guard.Unload(problem)
                     return
                 end
@@ -529,7 +548,6 @@ local function Finish(pose)
         corners[corner * 3 + 1], corners[corner * 3 + 2], corners[corner * 3 + 3] = point.X, point.Y, point.Z
     end
     pose.Corners = corners
-    pose.Radius = half.Magnitude
     pose.CX, pose.CY, pose.CZ = pose.Position.X, pose.Position.Y, pose.Position.Z
     return pose
 end
@@ -714,7 +732,11 @@ local function UpdatePallets(now)
 end
 
 local function ScanWindows(map)
+    local started = os.clock()
     local descendants = map:GetDescendants()
+    local blocked = os.clock() - started
+    stats.Scans += 1
+    if blocked > stats.ScanMax then stats.ScanMax = blocked end
     local found = table.clone(windows)
     for index, object in descendants do
         if index % 500 == 0 then
@@ -812,31 +834,6 @@ local function RestoreWindows(map)
     return true
 end
 
--- Compares our own projection with WorldToScreen on three points. If they agree to within 1.5 px,
--- everything is projected with plain math (no API call per corner); otherwise the old path is used.
-function frame.Calibrate()
-    local focal, halfWidth, halfHeight = frame.Focal, frame.HalfWidth, frame.HalfHeight
-    local own, real = {}, {}
-    for i, probe in {{10, 5}, {-10, -5}, {3, -4}} do
-        local side, rise = probe[1], probe[2]
-        local screen, visible = WorldToScreen(Vector3.new(
-            frame.PX + frame.LX * 30 + frame.RX * side + frame.UX * rise,
-            frame.PY + frame.LY * 30 + frame.RY * side + frame.UY * rise,
-            frame.PZ + frame.LZ * 30 + frame.RZ * side + frame.UZ * rise))
-        if not visible then return false end
-        own[i] = {halfWidth + side * focal / 30, halfHeight - rise * focal / 30}
-        real[i] = {screen.X, screen.Y}
-    end
-    local dx, dy = own[1][1] - own[2][1], own[1][2] - own[2][2]
-    if math.abs(dx) < 1 or math.abs(dy) < 1 then return false end
-    local ax, ay = (real[1][1] - real[2][1]) / dx, (real[1][2] - real[2][2]) / dy
-    if ax < .5 or ax > 2 or ay < .5 or ay > 2 then return false end
-    local bx, by = real[1][1] - ax * own[1][1], real[1][2] - ay * own[1][2]
-    if math.abs(ax * own[3][1] + bx - real[3][1]) > 1.5 or math.abs(ay * own[3][2] + by - real[3][2]) > 1.5 then return false end
-    frame.AX, frame.BX, frame.AY, frame.BY = ax, bx, ay, by
-    return true
-end
-
 local function UpdateCamera(now)
     local camera = workspace.CurrentCamera
     if not camera then
@@ -866,10 +863,6 @@ local function UpdateCamera(now)
     end
     local focal = frame.Focal
     frame.Ready = focal ~= nil and focal == focal and focal > 0 and focal < 1e5 and frame.HalfWidth >= 1 and frame.HalfHeight >= 1
-    if frame.Ready and (not frame.NextCal or now >= frame.NextCal) then
-        frame.NextCal = now + .5
-        frame.Fast = frame.Calibrate()
-    end
 end
 
 local lines = {}
@@ -894,10 +887,12 @@ local function DrawLine(x1, y1, x2, y2, color)
     if entry.X1 ~= x1 or entry.Y1 ~= y1 then
         entry.X1, entry.Y1 = x1, y1
         entry.Object.From = Vector2.new(x1, y1)
+        stats.Writes += 1
     end
     if entry.X2 ~= x2 or entry.Y2 ~= y2 then
         entry.X2, entry.Y2 = x2, y2
         entry.Object.To = Vector2.new(x2, y2)
+        stats.Writes += 1
     end
     if entry.Color ~= color then
         entry.Color = color
@@ -933,6 +928,7 @@ local function DrawText(x, y, text, color)
     if entry.X ~= x or entry.Y ~= y then
         entry.X, entry.Y = x, y
         entry.Object.Position = Vector2.new(x, y)
+        stats.Writes += 1
     end
     if entry.Text ~= text then
         entry.Text = text
@@ -989,6 +985,11 @@ local function DrawTriangle(x1, y1, x2, y2, x3, y3, color)
     end
 end
 
+local function DrawLabel(pose, text, color)
+    local screen, visible = WorldToScreen(Vector3.new(pose.CX, pose.CY, pose.CZ))
+    if visible then DrawText(screen.X, screen.Y, text, color) end
+end
+
 local screenX, screenY = table.create(12), table.create(12)
 local order, hull = table.create(12), table.create(24)
 local corner = {
@@ -1012,14 +1013,11 @@ local function Highlight(pose, color, anyDistance)
     local ux, uy, uz = frame.UX, frame.UY, frame.UZ
     local ox, oy, oz = pose.CX - px, pose.CY - py, pose.CZ - pz
     if not anyDistance and ox * ox + oy * oy + oz * oz > highlightDistance * highlightDistance then return end
-    if ox * lx + oy * ly + oz * lz + pose.Radius < .2 then return end -- completely behind the camera
 
     local corners = pose.Corners
     local halfWidth, halfHeight, focal = frame.HalfWidth, frame.HalfHeight, frame.Focal
     local sides, rises, depths, near = corner.Side, corner.Rise, corner.Depth, corner.Near
     local points, behind = 0, false
-    local fast, ax, bx, ay, by = frame.Fast, 1, 0, 1, 0
-    if fast then ax, bx, ay, by = frame.AX, frame.BX, frame.AY, frame.BY end
     for i = 1, 8 do
         local base = i * 3 - 2
         local wx, wy, wz = corners[base], corners[base + 1], corners[base + 2]
@@ -1029,17 +1027,12 @@ local function Highlight(pose, color, anyDistance)
         sides[i], rises[i], depths[i] = side, rise, depth
         if depth >= near then
             points += 1
-            local scale = focal / depth
-            local sx, sy = halfWidth + side * scale, halfHeight - rise * scale
-            if fast then
-                screenX[points], screenY[points] = sx * ax + bx, sy * ay + by
+            local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
+            if visible then
+                screenX[points], screenY[points] = screen.X, screen.Y
             else
-                local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
-                if visible then
-                    screenX[points], screenY[points] = screen.X, screen.Y
-                else
-                    screenX[points], screenY[points] = sx, sy
-                end
+                local scale = focal / depth
+                screenX[points], screenY[points] = halfWidth + side * scale, halfHeight - rise * scale
             end
         else
             behind = true
@@ -1058,8 +1051,8 @@ local function Highlight(pose, color, anyDistance)
             if (depthA >= near) ~= (depthB >= near) then
                 local t = (near - depthA) / (depthB - depthA)
                 points += 1
-                screenX[points] = (halfWidth + (sides[a] + (sides[b] - sides[a]) * t) * scale) * ax + bx
-                screenY[points] = (halfHeight - (rises[a] + (rises[b] - rises[a]) * t) * scale) * ay + by
+                screenX[points] = halfWidth + (sides[a] + (sides[b] - sides[a]) * t) * scale
+                screenY[points] = halfHeight - (rises[a] + (rises[b] - rises[a]) * t) * scale
             end
         end
     end
@@ -1119,18 +1112,10 @@ local function Project(wx, wy, wz, minDepth)
     local x, y, z = wx - frame.PX, wy - frame.PY, wz - frame.PZ
     local depth = x * frame.LX + y * frame.LY + z * frame.LZ
     if depth < (minDepth or .1) then return nil end
-    local scale = frame.Focal / depth
-    if frame.Fast then
-        return (frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale) * frame.AX + frame.BX, (frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale) * frame.AY + frame.BY
-    end
     local screen, visible = WorldToScreen(Vector3.new(wx, wy, wz))
     if visible then return screen.X, screen.Y end
+    local scale = frame.Focal / depth
     return frame.HalfWidth + (x * frame.RX + y * frame.RY + z * frame.RZ) * scale, frame.HalfHeight - (x * frame.UX + y * frame.UY + z * frame.UZ) * scale
-end
-
-local function DrawLabel(pose, text, color)
-    local x, y = Project(pose.CX, pose.CY, pose.CZ)
-    if x and x >= 0 and y >= 0 and x <= frame.HalfWidth * 2 and y <= frame.HalfHeight * 2 then DrawText(x, y, text, color) end
 end
 
 local function TeamName(player)
@@ -2484,6 +2469,20 @@ do
     end
 end
 
+local function PrintStats(now)
+    if now < stats.Next then return end
+    local elapsed = now - stats.Next + 5
+    if stats.Next > 0 then
+        print(string.format("[Kaelis] loop %d/s (%.1f ms/s) | render %d/s (%.2f ms avg, %d lines, %d writes/s) | skill %d/s | %d window scans (%.0f ms max, first call blocks)",
+            stats.Loops / elapsed, stats.LoopTime * 1000 / elapsed, stats.Renders / elapsed,
+            if stats.Renders > 0 then stats.RenderTime * 1000 / stats.Renders else 0, stats.Lines, stats.Writes / elapsed,
+            stats.Skill / elapsed, stats.Scans, stats.ScanMax * 1000))
+    end
+    stats.Loops, stats.LoopTime, stats.Renders, stats.RenderTime, stats.Writes = 0, 0, 0, 0, 0
+    stats.Skill, stats.Scans, stats.ScanMax = 0, 0, 0
+    stats.Next = now + 5
+end
+
 local UpdatePumpkins, RenderPumpkins
 
 do
@@ -2598,6 +2597,7 @@ do
 end
 
 local function Render()
+    local started = os.clock()
     world.Blind.Step(tick())
     usedLines, usedTexts, usedTriangles = 0, 0, 0
     parry.DotX = nil
@@ -2663,6 +2663,11 @@ local function Render()
             entry.Object.Visible = false
         end
     end
+    if bDebugStats then
+        stats.Renders += 1
+        stats.Lines = usedLines
+        stats.RenderTime += os.clock() - started
+    end
 end
 
 AddJob("Main", false, function()
@@ -2683,6 +2688,7 @@ AddJob("Main", false, function()
             Sleep(.5)
         else
             local now = tick()
+            local started = os.clock()
             if paused then
                 paused = false
                 for _, tracker in trackers do ResetTracker(tracker) end
@@ -2742,6 +2748,11 @@ AddJob("Main", false, function()
                 end
                 windowCount = count or windowCount
                 nextWindowScan = tick() + windowScanInterval
+            end
+            if bDebugStats then
+                stats.Loops += 1
+                stats.LoopTime += os.clock() - started
+                PrintStats(tick())
             end
             Sleep(loopInterval)
         end
@@ -2834,6 +2845,7 @@ AddJob("Skill check", true, function()
             end
             if check and line and goal and not guiRotationOffset then
                 if DetectLayout() then
+                    stats.Skill += 1
                     Sleep(1 / 60)
                     continue
                 end
@@ -2862,6 +2874,7 @@ AddJob("Skill check", true, function()
                     pressed, lastNeedle, step = false, 0, 0
                 end
             end
+            stats.Skill += 1
             Sleep(1 / 60)
         end
     end
@@ -3982,11 +3995,8 @@ function Window:Step()
     end
     if self.Fade > 0 then self:DrawWindow() end
     if not self.Alive then return end
-    if self.Fade > 0 or not self.AllHidden then
-        for kind, pool in self.Pools do
-            for i = self.Used[kind] + 1, #pool do Set(pool[i], "Visible", false) end
-        end
-        self.AllHidden = self.Fade <= 0
+    for kind, pool in self.Pools do
+        for i = self.Used[kind] + 1, #pool do Set(pool[i], "Visible", false) end
     end
 
     if self.BlockInput then
@@ -4013,7 +4023,7 @@ function Window:start()
     task.spawn(function()
         while self.Alive do
             self:Step()
-            task.wait(if self.Visible or self.Fade > 0 then 1 / 60 else 1 / 20)
+            task.wait(1 / 60)
         end
     end)
     return self
@@ -4043,10 +4053,7 @@ if UILib then
     local window = UILib.new({Title = "Kaelis", Subtitle = "Violence District", Version = "2.0", Folder = "AndrisMatchaVD", Footer = "Matcha", BlockInput = true})
     moonwalk.Window = window
     window.OnUnload = function()
-        if Running() then
-            _G.KaelisSupervisor = nil -- closed from the menu, so do not restart
-            guard.Unload("menu unloaded")
-        end
+        if Running() then guard.Unload("menu unloaded") end
     end
 
     local function Bool(setter)
@@ -4168,47 +4175,6 @@ do
     if #notes > 0 then line ..= " | " .. table.concat(notes, ", ") end
     print(line)
 end
-
-end -- Kaelis
-
--- Starts the script once the game is fully loaded and starts it again whenever it shuts itself down
--- (new round, teleport, rebuilt services), so it never has to be executed by hand again.
-local supervisor = {}
-_G.KaelisSupervisor = supervisor
-
-local function GameReady()
-    local ok, result = pcall(function()
-        return game.GameId == 6739698191 and game.JobId ~= "" and game:GetService("Players").LocalPlayer ~= nil and workspace.CurrentCamera ~= nil
-    end)
-    return ok and result == true
-end
-
-task.spawn(function()
-    local crashes, first = 0, true
-    while _G.KaelisSupervisor == supervisor do
-        local needed, stable, waited = if first then 1 else 3, 0, 0
-        while _G.KaelisSupervisor == supervisor and stable < needed and waited < 180 do
-            if GameReady() then stable += 1 else stable = 0 end
-            if stable < needed then
-                task.wait(.5)
-                waited += .5
-            end
-        end
-        if _G.KaelisSupervisor ~= supervisor then return end
-        first = false
-        local started = tick()
-        local ok, err = pcall(Kaelis)
-        if not ok then
-            print("[Kaelis] failed to start: " .. tostring(err))
-            _G.MatchaVDRunId = nil
-        end
-        local runId = _G.MatchaVDRunId
-        while _G.KaelisSupervisor == supervisor and runId ~= nil and _G.MatchaVDRunId == runId do task.wait(.5) end
-        if _G.KaelisSupervisor ~= supervisor then return end
-        if tick() - started > 30 then crashes = 0 else crashes += 1 end
-        task.wait(math.min(crashes * 3, 20))
-    end
-end)
 
 else
     print("Not in Violence District")
